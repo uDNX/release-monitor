@@ -1,0 +1,17 @@
+# PyInstaller
+build/
+dist/
+*.spec
+*.exe
+installer_output/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
