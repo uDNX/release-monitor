@@ -1,7 +1,7 @@
 ; Instalador do Monitor de Releases (Inno Setup 6.3 ou mais novo)
 ; Compile com:  ISCC.exe installer.iss   (ou rode build_installer.bat, que faz tudo)
 #define MyAppName "Monitor de Releases"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "DNX"
 #define MyAppExeName "Monitor de Releases.exe"
 

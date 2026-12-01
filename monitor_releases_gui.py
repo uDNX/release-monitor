@@ -6,10 +6,12 @@ Dica: renomeie para .pyw para abrir sem a janela preta do console.
 """
 
 import copy
+import ctypes
 import json
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -29,7 +31,10 @@ except ImportError:
 
 CFG_PATH = Path.home() / ".release_monitor_gui.json"
 API = "https://api.github.com/repos/{repo}/releases?per_page=15"
-DEFAULT_CFG = {"repos": [], "interval": 10,
+USER_API = "https://api.github.com/user"  # usado só para validar o token
+TOKEN_HOSTS = {"api.github.com"}  # o token só é enviado para estes hosts
+CRED_TARGET = "MonitorDeReleases:github-pat"  # nome da credencial no Windows Credential Manager
+DEFAULT_CFG = {"repos": [], "interval": 10, "interval_value": 10, "interval_unit": "min",
                "prereleases": False, "sound": True, "notes_lang": "pt", "seen": {}}
 
 # Tema escuro (estilo GitHub)
@@ -41,14 +46,29 @@ FONT = "Segoe UI"
 # ----------------------------------------------------------------- utilidades
 def load_cfg():
     cfg = copy.deepcopy(DEFAULT_CFG)
+    loaded = {}
     try:
-        cfg.update(json.loads(CFG_PATH.read_text(encoding="utf-8")))
+        loaded = json.loads(CFG_PATH.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cfg.update(loaded)
     except (OSError, json.JSONDecodeError):
         pass
+    # Compatibilidade: versões anteriores salvavam o intervalo somente em minutos.
+    if "interval_value" not in loaded:
+        cfg["interval_value"] = cfg.get("interval", DEFAULT_CFG["interval"])
+        cfg["interval_unit"] = "min"
+    if cfg.get("interval_unit") not in ("sec", "min"):
+        cfg["interval_unit"] = "min"
+    try:
+        cfg["interval_value"] = int(cfg.get("interval_value", 10))
+    except (TypeError, ValueError):
+        cfg["interval_value"] = 10
     return cfg
 
 
 def save_cfg(cfg):
+    # Segurança: o token vive só no Credential Manager; qualquer chave "token" é descartada ao gravar.
+    cfg = {k: v for k, v in cfg.items() if "token" not in str(k).lower()}
     try:
         CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     except OSError:
@@ -92,27 +112,241 @@ def ago(iso):
     return f"há {int(s // 86400)} d"
 
 
-def fetch_releases(repo, etag=None):
+# ---------------------------------------------- autenticação (GitHub PAT)
+class CredentialError(Exception):
+    """Falha ao acessar o Windows Credential Manager. A mensagem nunca contém o token."""
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _CREDENTIALW(ctypes.Structure):  # CREDENTIALW da API do Windows (80 bytes em 64 bits)
+    _fields_ = [("Flags", ctypes.c_uint32), ("Type", ctypes.c_uint32), ("TargetName", ctypes.c_wchar_p),
+                ("Comment", ctypes.c_wchar_p), ("LastWritten", _FILETIME), ("CredentialBlobSize", ctypes.c_uint32),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", ctypes.c_uint32),
+                ("AttributeCount", ctypes.c_uint32), ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", ctypes.c_wchar_p), ("UserName", ctypes.c_wchar_p)]
+
+
+class WindowsCredentialStore:
+    """Guarda o token no Gerenciador de Credenciais do Windows, no cofre do usuário atual.
+    Usa só ctypes + advapi32 (nenhuma dependência extra). Fora do Windows fica indisponível."""
+
+    CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE = 1, 2
+    ERROR_NOT_FOUND, MAX_BLOB = 1168, 2560  # CRED_MAX_CREDENTIAL_BLOB_SIZE
+
+    def __init__(self, target=CRED_TARGET):
+        self.target = target
+        self.available = os.name == "nt"
+        if self.available:
+            dll = ctypes.WinDLL("advapi32", use_last_error=True)
+            ptr = ctypes.POINTER(_CREDENTIALW)
+            dll.CredWriteW.argtypes, dll.CredWriteW.restype = [ptr, ctypes.c_uint32], ctypes.c_int
+            dll.CredReadW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ptr)]
+            dll.CredReadW.restype = ctypes.c_int
+            dll.CredDeleteW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+            dll.CredDeleteW.restype = ctypes.c_int
+            dll.CredFree.argtypes, dll.CredFree.restype = [ctypes.c_void_p], None
+            self._dll = dll
+
+    def read(self):
+        """Devolve o token salvo ou None se não houver."""
+        if not self.available:
+            return None
+        ptr = ctypes.POINTER(_CREDENTIALW)()
+        if not self._dll.CredReadW(self.target, self.CRED_TYPE_GENERIC, 0, ctypes.byref(ptr)):
+            err = ctypes.get_last_error()
+            if err == self.ERROR_NOT_FOUND:
+                return None
+            raise CredentialError(f"Não foi possível ler o Credential Manager (erro {err}).")
+        try:
+            cred = ptr.contents
+            raw = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize) if cred.CredentialBlobSize else b""
+            return raw.decode("utf-16-le").strip() or None
+        except UnicodeDecodeError:
+            raise CredentialError("A credencial salva está corrompida; remova-a e salve de novo.") from None
+        finally:
+            self._dll.CredFree(ptr)
+
+    def write(self, token):
+        """Grava (ou substitui) o token."""
+        if not self.available:
+            raise CredentialError("O Credential Manager só está disponível no Windows.")
+        blob = token.encode("utf-16-le")
+        if not blob or len(blob) > self.MAX_BLOB:
+            raise CredentialError("Token vazio ou grande demais para o Credential Manager.")
+        buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+        cred = _CREDENTIALW()
+        cred.Type, cred.Persist = self.CRED_TYPE_GENERIC, self.CRED_PERSIST_LOCAL_MACHINE
+        cred.TargetName = self.target
+        cred.UserName = os.environ.get("USERNAME") or "github-pat"
+        cred.Comment = "Token do GitHub (Monitor de Releases)"
+        cred.CredentialBlobSize = len(blob)
+        cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+        ok = self._dll.CredWriteW(ctypes.byref(cred), 0)
+        err = ctypes.get_last_error()
+        ctypes.memset(buf, 0, len(blob))  # apaga a cópia do token no buffer
+        if not ok:
+            raise CredentialError(f"Não foi possível gravar no Credential Manager (erro {err}).")
+
+    def delete(self):
+        """Remove o token salvo. Devolve True se existia."""
+        if not self.available:
+            raise CredentialError("O Credential Manager só está disponível no Windows.")
+        if self._dll.CredDeleteW(self.target, self.CRED_TYPE_GENERIC, 0):
+            return True
+        err = ctypes.get_last_error()
+        if err == self.ERROR_NOT_FOUND:
+            return False
+        raise CredentialError(f"Não foi possível remover do Credential Manager (erro {err}).")
+
+
+def resolve_token(store, environ=None):
+    """Prioridade: 1) Credential Manager, 2) variável GITHUB_TOKEN, 3) sem autenticação.
+    Devolve (token, origem); origem é 'credential_manager', 'env' ou None."""
+    try:
+        token = store.read() if store else None
+    except CredentialError:
+        token = None
+    if token:
+        return token, "credential_manager"
+    token = ((os.environ if environ is None else environ).get("GITHUB_TOKEN") or "").strip()
+    return (token, "env") if token else (None, None)
+
+
+_TOKEN_RE = re.compile(r"github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|(?i:bearer)\s+[A-Za-z0-9._\-]{8,}")
+
+
+def redact(text, *secrets):
+    """Tira tokens de qualquer texto que vá para a interface."""
+    text = str(text)
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "***")
+    return _TOKEN_RE.sub("***", text)
+
+
+class GitHubError(RuntimeError):
+    """Erro da API. kind: auth | rate_limit | forbidden | not_found | http | network."""
+
+    def __init__(self, kind, message, rate=None, wait_until=None):
+        super().__init__(message)
+        self.kind, self.rate, self.wait_until = kind, rate or {}, wait_until
+
+
+def parse_rate(headers):
+    """Lê X-RateLimit-Limit / -Remaining / -Reset (qualquer um pode faltar)."""
+    def num(name):
+        try:
+            return int(headers.get(name))
+        except (TypeError, ValueError):
+            return None
+    return {"limit": num("X-RateLimit-Limit"), "remaining": num("X-RateLimit-Remaining"), "reset": num("X-RateLimit-Reset")}
+
+
+def fmt_clock(epoch):
+    return datetime.fromtimestamp(epoch).strftime("%H:%M")
+
+
+def _origin(url):
+    u = urllib.parse.urlsplit(url)
+    return (u.scheme, u.hostname, u.port or {"https": 443, "http": 80}.get(u.scheme))
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Não repassa o Authorization quando o redirecionamento muda de origem (esquema, host ou porta)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(req.full_url) != _origin(newurl):
+            for bag in (new.headers, new.unredirected_hdrs):
+                for key in [k for k in bag if k.lower() == "authorization"]:
+                    del bag[key]
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirect)
+
+
+def _request(url, token=None, etag=None):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "release-monitor-gui"}
-    if os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    if token and urllib.parse.urlsplit(url).hostname in TOKEN_HOSTS:
+        headers["Authorization"] = f"Bearer {token}"
     if etag:
         headers["If-None-Match"] = etag
+    return urllib.request.Request(url, headers=headers)
+
+
+def _github_error(e, repo, token):
+    """Converte um HTTPError em GitHubError (mensagem em português, sem expor o token)."""
+    rate = parse_rate(e.headers)
     try:
-        with urllib.request.urlopen(urllib.request.Request(API.format(repo=repo), headers=headers), timeout=20) as r:
-            return json.loads(r.read()), r.headers.get("ETag")
+        retry = int(e.headers.get("Retry-After"))
+    except (TypeError, ValueError):
+        retry = None
+    if e.code == 401:
+        msg = ("Token do GitHub inválido, expirado ou sem autorização (HTTP 401). "
+               "Abra ⚙ Configurações para trocá-lo." if token else "O GitHub exigiu autenticação (HTTP 401).")
+        return GitHubError("auth", msg, rate)
+    if e.code in (403, 429):
+        try:
+            body = e.read(2048).decode("utf-8", "replace").lower()
+        except Exception:  # noqa: BLE001
+            body = ""
+        if e.code == 429 or retry is not None or rate.get("remaining") == 0 or "rate limit" in body:
+            wait = None
+            if retry is not None:
+                wait, when = time.time() + retry, f"tente de novo em {retry} s"
+            elif rate.get("reset"):
+                wait, when = rate["reset"] + 1, f"volta às {fmt_clock(rate['reset'])}"
+            else:
+                when = "tente mais tarde"
+            tip = "" if token else " Configure um token em ⚙ Configurações para aumentar o limite."
+            return GitHubError("rate_limit", f"Limite de requisições da API do GitHub atingido; {when}.{tip}", rate, wait)
+        extra = " O token pode não ter acesso a este repositório (ou exigir autorização SSO)." if token else ""
+        return GitHubError("forbidden", f"Acesso negado a '{repo}' (HTTP 403).{extra}", rate)
+    if e.code == 404:
+        what = "não encontrado (ou o token não tem acesso a ele)" if token else "não encontrado (ou é privado)"
+        return GitHubError("not_found", f"'{repo}' {what}.", rate)
+    return GitHubError("http", f"Erro HTTP {e.code} em '{repo}'.", rate)
+
+
+def fetch_releases(repo, etag=None, token=None):
+    """Consulta os releases. Devolve (lista | None se 304, etag, limites da API)."""
+    url = API.format(repo=repo)
+    try:
+        with _OPENER.open(_request(url, token, etag), timeout=20) as r:
+            return json.loads(r.read()), r.headers.get("ETag"), parse_rate(r.headers)
     except urllib.error.HTTPError as e:
         if e.code == 304:
-            return None, etag
-        if e.code == 404:
-            raise RuntimeError(f"'{repo}' não encontrado (ou é privado).")
-        if e.code in (403, 429):
-            reset = e.headers.get("X-RateLimit-Reset")
-            when = datetime.fromtimestamp(int(reset)).strftime("%H:%M") if reset else "?"
-            raise RuntimeError(f"Limite da API atingido; volta às {when}. Defina GITHUB_TOKEN.")
-        raise RuntimeError(f"Erro HTTP {e.code} em '{repo}'.")
+            return None, etag, parse_rate(e.headers)
+        raise _github_error(e, repo, token) from None
     except urllib.error.URLError as e:
-        raise RuntimeError(f"Sem conexão: {e.reason}")
+        raise GitHubError("network", redact(f"Sem conexão: {e.reason}", token)) from None
+
+
+def validate_github_token(token):
+    """Testa o token em GET /user. Devolve {ok, login, rate, kind, message}.
+    kind: None (válido) | 'auth' (recusado) | 'rate_limit' / 'forbidden' / 'network' / 'http' (inconclusivo)."""
+    token = (token or "").strip()
+    bad = {"ok": False, "login": None, "rate": {}}
+    if not token:
+        return {**bad, "kind": "auth", "message": "Nenhum token informado."}
+    if urllib.parse.urlsplit(USER_API).hostname not in TOKEN_HOSTS:
+        return {**bad, "kind": "http", "message": "Endereço de validação não permitido."}
+    try:
+        with _OPENER.open(_request(USER_API, token), timeout=20) as r:
+            body = json.loads(r.read())
+            return {"ok": True, "login": body.get("login"), "rate": parse_rate(r.headers), "kind": None, "message": ""}
+    except urllib.error.HTTPError as e:
+        err = _github_error(e, "validação", token)
+        msg = "Token inválido, expirado ou sem autorização (HTTP 401)." if err.kind == "auth" else str(err)
+        return {**bad, "rate": err.rate, "kind": err.kind, "message": redact(msg, token)}
+    except urllib.error.URLError as e:
+        return {**bad, "kind": "network", "message": redact(f"Sem conexão: {e.reason}", token)}
+    except (ValueError, OSError) as e:
+        return {**bad, "kind": "http", "message": f"Resposta inesperada do GitHub ({e.__class__.__name__})."}
 
 
 def _translate_chunk(text):
@@ -268,12 +502,235 @@ def card(parent):
 
 
 # ------------------------------------------------------------------ aplicação
+class SettingsWindow:
+    """Janela de configurações: autenticação no GitHub com Personal Access Token (PAT)."""
+
+    SOURCES = {"credential_manager": "Credential Manager do Windows", "env": "Variável de ambiente GITHUB_TOKEN"}
+
+    def __init__(self, app):
+        self.app, self.busy, self.q = app, False, queue.Queue()
+        t = self.top = tk.Toplevel(app.root)
+        t.title("Configurações")
+        t.configure(bg=BG)
+        t.resizable(False, False)
+        t.transient(app.root)
+        t.protocol("WM_DELETE_WINDOW", self.close)
+        t.bind("<Escape>", lambda e: self.close())
+
+        body = tk.Frame(t, bg=BG)
+        body.pack(fill="both", expand=True, padx=22, pady=18)
+        tk.Label(body, text="🔑  Autenticação no GitHub", bg=BG, fg=FG, font=(FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(body, bg=BG, fg=MUTED, font=(FONT, 10), wraplength=480, justify="left",
+                 text="Um Personal Access Token (PAT) aumenta o limite de requisições e permite acompanhar "
+                      "repositórios privados. Para repositórios públicos ele não precisa de nenhuma permissão."
+                 ).pack(anchor="w", pady=(2, 12))
+
+        box = card(body)
+        box.pack(fill="x")
+        inner = tk.Frame(box, bg=CARD)
+        inner.pack(fill="x", padx=16, pady=12)
+        self.vars = {k: tk.StringVar() for k in ("source", "account", "status", "quota")}
+        for key, label in (("source", "Origem do token"), ("account", "Conta"), ("status", "Status"),
+                           ("quota", "Limite de requisições")):
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=label, bg=CARD, fg=MUTED, font=(FONT, 10), width=18, anchor="w").pack(side="left")
+            tk.Label(row, textvariable=self.vars[key], bg=CARD, fg=FG, font=(FONT, 10, "bold"), anchor="w",
+                     justify="left", wraplength=270).pack(side="left")
+
+        tk.Label(body, text="Token", bg=BG, fg=MUTED, font=(FONT, 10)).pack(anchor="w", pady=(14, 4))
+        erow = tk.Frame(body, bg=BG)
+        erow.pack(fill="x")
+        self.token_var = tk.StringVar()
+        self.entry = tk.Entry(erow, textvariable=self.token_var, show="•", bg=CARD2, fg=FG, insertbackground=FG,
+                              relief="flat", highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE,
+                              font=(FONT, 11))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=6)
+        self.entry.bind("<Return>", lambda e: self.on_save())
+        self.show_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(erow, text="mostrar", variable=self.show_var, command=self.toggle_show, bg=BG, fg=FG,
+                       selectcolor=CARD2, activebackground=BG, activeforeground=FG, bd=0, highlightthickness=0,
+                       font=(FONT, 10)).pack(side="left", padx=(10, 0))
+        self.msg = tk.Label(body, bg=BG, fg=MUTED, font=(FONT, 10), wraplength=480, justify="left", anchor="w")
+        self.msg.pack(fill="x", pady=(10, 0))
+
+        brow = tk.Frame(body, bg=BG)
+        brow.pack(fill="x", pady=(14, 0))
+        self.save_btn = button(brow, "Salvar token", self.on_save, "primary")
+        self.save_btn.pack(side="left")
+        self.val_btn = button(brow, "Validar", self.on_validate)
+        self.val_btn.pack(side="left", padx=8)
+        self.del_btn = button(brow, "Remover token", self.on_remove)
+        self.del_btn.pack(side="left")
+        button(brow, "Fechar", self.close).pack(side="right")
+        tk.Label(body, bg=BG, fg=MUTED, font=(FONT, 9), wraplength=480, justify="left",
+                 text="O token fica guardado no Gerenciador de Credenciais do Windows, vinculado ao seu usuário. "
+                      "Nunca é gravado em arquivo de configuração."
+                 ).pack(anchor="w", pady=(14, 0))
+
+        self.refresh()
+        t.update_idletasks()
+        r = app.root
+        t.geometry(f"+{r.winfo_rootx() + max(0, (r.winfo_width() - t.winfo_width()) // 2)}"
+                   f"+{r.winfo_rooty() + 60}")
+        try:
+            t.wait_visibility()
+            t.grab_set()
+        except tk.TclError:
+            pass
+        self.entry.focus_set()
+
+    # ---------------------------------------------------------------- estado
+    def toggle_show(self):
+        self.entry.config(show="" if self.show_var.get() else "•")
+
+    def set_msg(self, text, kind="info"):
+        self.msg.config(text=text, fg={"ok": "#56d364", "err": "#ff7b72", "warn": AMBER}.get(kind, MUTED))
+
+    def refresh(self):
+        app, v = self.app, self.vars
+        v["source"].set(self.SOURCES.get(app.token_source, "Nenhum (sem autenticação)"))
+        v["account"].set(app.auth_login or "—")
+        if app.auth_blocked:
+            v["status"].set("⚠ Token recusado pelo GitHub (HTTP 401)")
+        elif app.token_source and app.auth_login:
+            v["status"].set("✓ Autenticado")
+        elif app.token_source:
+            v["status"].set("Em uso (ainda não validado)")
+        else:
+            v["status"].set("Sem autenticação")
+        r = app.rate
+        if r and r.get("limit") is not None and r.get("remaining") is not None:
+            when = f" · reinicia às {fmt_clock(r['reset'])}" if r.get("reset") else ""
+            v["quota"].set(f"restam {r['remaining']} de {r['limit']}{when}")
+        else:
+            v["quota"].set("ainda não consultado")
+        if not app.creds.available:
+            self.set_msg("O Credential Manager só está disponível no Windows: não é possível salvar o token aqui.", "warn")
+        try:
+            app.creds.read()
+        except CredentialError as e:  # o Windows negou a leitura: o app seguiu para as outras fontes, e isso precisa aparecer
+            self.set_msg(f"⚠ {e} Usando outra fonte de autenticação.", "err")
+        self.save_btn.config(text="Substituir token" if app.token_source == "credential_manager" else "Salvar token")
+        self.apply_states()
+
+    def apply_states(self):
+        idle = "disabled" if self.busy else "normal"
+        self.save_btn.config(state=idle if self.app.creds.available else "disabled")
+        self.val_btn.config(state=idle)
+        self.del_btn.config(state=idle if self.app.token_source == "credential_manager" else "disabled")
+
+    # ---------------------------------------------------------------- validação (em thread)
+    def run_validation(self, token, then):
+        if self.busy:
+            return
+        self.busy = True
+        self.apply_states()
+        self.set_msg("Validando com o GitHub…")
+        threading.Thread(target=lambda: self.q.put((token, then, validate_github_token(token))), daemon=True).start()
+        self.top.after(100, self.poll)
+
+    def poll(self):
+        if not self.top.winfo_exists():
+            return
+        try:
+            token, then, result = self.q.get_nowait()
+        except queue.Empty:
+            self.top.after(100, self.poll)
+            return
+        self.busy = False
+        self.apply_states()
+        self.app.note_rate(result.get("rate"))
+        then(token, result)
+
+    def on_validate(self):
+        typed = self.token_var.get().strip()
+        token = typed or self.app.token
+        if not token:
+            self.set_msg("Cole um token no campo acima (ou configure um) para validar.", "warn")
+            return
+        self.run_validation(token, lambda tok, r: self.after_validate(r, bool(typed)))
+
+    def after_validate(self, r, typed):
+        if r["ok"]:
+            if not typed:
+                self.app.auth_login = r["login"]
+            self.set_msg(f"✓ Token válido — conta {r['login']}." + ("" if typed else " (token em uso)"), "ok")
+        elif r["kind"] == "auth":
+            self.set_msg(f"✗ O GitHub recusou o token: {r['message']}", "err")
+        else:
+            self.set_msg(f"Não foi possível validar agora: {r['message']}", "warn")
+        self.refresh()
+
+    # ---------------------------------------------------------------- salvar / remover
+    def on_save(self):
+        token = self.token_var.get().strip()
+        if not token:
+            self.set_msg("Cole o token no campo acima.", "warn")
+        elif self.app.creds.available:
+            self.run_validation(token, self.after_save_validation)
+
+    def after_save_validation(self, token, r):
+        if r["ok"]:
+            self.store(token, r["login"])
+            return
+        why = "O GitHub recusou este token." if r["kind"] == "auth" else "Não foi possível validar o token agora."
+        if messagebox.askyesno("Salvar mesmo assim?", f"{why}\n\n{r['message']}\n\nDeseja salvar mesmo assim?",
+                               parent=self.top):
+            self.store(token, None)
+        else:
+            self.set_msg(f"Token não salvo. {r['message']}", "warn")
+            self.refresh()
+
+    def store(self, token, login):
+        try:
+            self.app.creds.write(token)
+        except CredentialError as e:
+            self.set_msg(redact(e, token), "err")
+            return
+        self.token_var.set("")
+        self.app.on_token_changed(login)
+        self.refresh()
+        self.set_msg("✓ Token salvo no Credential Manager" +
+                     (f" — autenticado como {login}." if login else " (sem validação)."), "ok")
+
+    def on_remove(self):
+        if self.app.token_source != "credential_manager":
+            self.set_msg("Não há token salvo no Credential Manager.", "warn")
+            return
+        if not messagebox.askyesno("Remover token", "Remover o token salvo no Credential Manager?\n\n"
+                                   "O app voltará a usar a variável GITHUB_TOKEN (se existir) ou funcionará "
+                                   "sem autenticação.", parent=self.top):
+            return
+        try:
+            self.app.creds.delete()
+        except CredentialError as e:
+            self.set_msg(str(e), "err")
+            return
+        self.app.on_token_changed()
+        self.refresh()
+        self.set_msg("Token removido.", "ok")
+
+    def close(self):
+        self.token_var.set("")
+        self.app.settings_win = None
+        self.top.destroy()
+
+
 class App:
     TITLE = "Monitor de Releases"
 
-    def __init__(self, root):
+    def __init__(self, root, creds=None):
         self.root = root
         self.cfg = load_cfg()
+        self.creds = creds if creds is not None else WindowsCredentialStore()
+        self.token, self.token_source = resolve_token(self.creds)  # nunca vai para o JSON de configuração
+        self.auth_login = None  # conta do token, depois de validado
+        self.auth_blocked = False  # 401: sem checagens automáticas até o token mudar
+        self.rate_block_until = 0.0  # limite da API atingido: sem checagens até esta hora
+        self.rate = None  # últimos limites vistos (limit/remaining/reset)
+        self.settings_win = None
+        self._recheck = False
         self.data = {}  # repo -> lista de releases
         self.new_keys = set()
         self.trans = {}  # (repo, tag) -> {'state': 'loading'|'ok'|'err', 'text': str}
@@ -311,6 +768,7 @@ class App:
         self.pill = tk.Label(right, font=(FONT, 10, "bold"), padx=12, pady=5)
         self.pill.pack(side="left", padx=(0, 10))
         button(right, "↻  Verificar agora", self.check_now).pack(side="left")
+        button(right, "⚙  Configurações", self.open_settings).pack(side="left", padx=(10, 0))
 
         # Repositórios (abas)
         self.chips = tk.Frame(r, bg=BG)
@@ -348,14 +806,19 @@ class App:
         self.toggle = button(foot, "⏸  Pausar", self.toggle_running)
         self.toggle.pack(side="left")
         tk.Label(foot, text="Verificar a cada", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(16, 6))
-        self.interval_var = tk.IntVar(value=int(self.cfg["interval"]))
-        sp = tk.Spinbox(foot, from_=1, to=120, width=4, textvariable=self.interval_var, command=self.on_options,
+        self.interval_var = tk.IntVar(value=int(self.cfg.get("interval_value", self.cfg["interval"])))
+        self.interval_unit_var = tk.StringVar(value="segundos" if self.cfg.get("interval_unit") == "sec" else "minutos")
+        sp = tk.Spinbox(foot, from_=1, to=3600, width=5, textvariable=self.interval_var, command=self.on_options,
                         bg=CARD2, fg=FG, buttonbackground=CARD2, relief="flat", insertbackground=FG,
                         highlightthickness=1, highlightbackground=LINE, font=(FONT, 10))
         sp.pack(side="left")
         sp.bind("<FocusOut>", lambda e: self.on_options())
         sp.bind("<Return>", lambda e: self.on_options())
-        tk.Label(foot, text="min", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(6, 14))
+        unit = tk.OptionMenu(foot, self.interval_unit_var, "segundos", "minutos", command=lambda _v: self.on_options())
+        unit.config(bg=CARD2, fg=FG, activebackground=CARD2, activeforeground=FG,
+                    highlightthickness=1, highlightbackground=LINE, relief="flat", bd=0, font=(FONT, 9))
+        unit["menu"].config(bg=CARD2, fg=FG, activebackground=BLUE, activeforeground="white")
+        unit.pack(side="left", padx=(6, 14))
         self.pre_var = tk.BooleanVar(value=self.cfg["prereleases"])
         self.sound_var = tk.BooleanVar(value=self.cfg["sound"])
         for text, var in (("Incluir pré-releases", self.pre_var), ("Som ao avisar", self.sound_var)):
@@ -492,7 +955,11 @@ class App:
             self.pill.config(text="＋  Comece adicionando", bg=CARD2, fg=MUTED)
             self.sub.set("Cole a URL de um repositório do GitHub para acompanhar os releases.")
             return
-        if self.errors:
+        if self.auth_blocked:
+            text, bg, fg = "🔒  Token inválido", "#4a1d1d", "#ff7b72"
+        elif time.time() < self.rate_block_until:
+            text, bg, fg = "⏳  Limite da API", "#3d2e0a", AMBER
+        elif self.errors:
             text, bg, fg = "⚠  Problema", "#4a1d1d", "#ff7b72"
         elif self.busy:
             text, bg, fg = "↻  Verificando…", "#10294d", BLUE
@@ -566,31 +1033,54 @@ class App:
             self.next_check = 0
         self.update_status()
 
+    def interval_seconds(self):
+        value = int(self.cfg.get("interval_value", self.cfg.get("interval", 10)))
+        return value if self.cfg.get("interval_unit") == "sec" else value * 60
+
     def on_options(self):
+        unit = "sec" if self.interval_unit_var.get() == "segundos" else "min"
         try:
-            minutes = max(1, min(120, int(self.interval_var.get())))
+            value = int(self.interval_var.get())
         except (tk.TclError, ValueError):
-            minutes = self.cfg["interval"]
-        self.interval_var.set(minutes)
-        self.cfg.update(interval=minutes, prereleases=self.pre_var.get(), sound=self.sound_var.get())
+            value = int(self.cfg.get("interval_value", self.cfg.get("interval", 10)))
+        # Evita polling excessivo contra a API do GitHub; segundos aceitam 5–3600.
+        value = max(5, min(3600, value)) if unit == "sec" else max(1, min(120, value))
+        self.interval_var.set(value)
+        self.interval_unit_var.set("segundos" if unit == "sec" else "minutos")
+        self.cfg.update(interval_value=value, interval_unit=unit,
+                        prereleases=self.pre_var.get(), sound=self.sound_var.get())
+        # Mantém a chave legada em minutos para versões antigas do aplicativo.
+        if unit == "min":
+            self.cfg["interval"] = value
         save_cfg(self.cfg)
+        self.next_check = time.time() + self.interval_seconds()
         self.render()
 
     # --------------------------------------------------------------- checagem
-    def check_now(self):
+    def check_now(self, auto=False):
         if self.busy or not self.cfg["repos"]:
+            return
+        # Menos requisições: não insiste com token recusado (nas checagens automáticas) nem durante o limite da API.
+        if (auto and self.auth_blocked) or time.time() < self.rate_block_until:
             return
         self.busy = True
         self.update_status()
-        threading.Thread(target=self.worker, args=(list(self.cfg["repos"]), dict(self.etags)), daemon=True).start()
+        threading.Thread(target=self.worker, args=(list(self.cfg["repos"]), dict(self.etags), self.token),
+                         daemon=True).start()
 
-    def worker(self, repos, etags):
+    def worker(self, repos, etags, token=None):
         for repo in repos:
             try:
-                data, etag = fetch_releases(repo, etags.get(repo))
+                data, etag, rate = fetch_releases(repo, etags.get(repo), token)
+                self.q.put(("rate", rate))
                 self.q.put(("ok", repo, etag, data))
+            except GitHubError as e:
+                self.q.put(("rate", e.rate))
+                self.q.put(("err", repo, redact(e, token), e.kind, e.wait_until))
+                if e.kind in ("auth", "rate_limit"):
+                    break  # não adianta insistir nos demais repositórios
             except Exception as e:  # noqa: BLE001
-                self.q.put(("err", repo, str(e)))
+                self.q.put(("err", repo, redact(e, token), "other", None))
         self.q.put(("done",))
 
     def poll_queue(self):
@@ -601,6 +1091,9 @@ class App:
                     self.handle_ok(*msg[1:])
                 elif msg[0] == "err":
                     self.errors[msg[1]] = msg[2]
+                    self.apply_error(*msg[3:])
+                elif msg[0] == "rate":
+                    self.note_rate(msg[1])
                 elif msg[0] == "trans":
                     _, key, text, err = msg
                     self.trans[key] = {"state": "err", "text": err} if err else {"state": "ok", "text": text}
@@ -608,7 +1101,10 @@ class App:
                 else:
                     self.busy = False
                     self.last_check = datetime.now()
-                    self.next_check = time.time() + self.cfg["interval"] * 60
+                    self.next_check = max(time.time() + self.interval_seconds(), self.rate_block_until)
+                    if self._recheck:  # o token mudou durante a checagem: refaz já, do zero
+                        self._recheck, self.next_check = False, 0
+                        self.etags.clear()
                     save_cfg(self.cfg)
                     self.render()
         except queue.Empty:
@@ -616,6 +1112,7 @@ class App:
         self.root.after(200, self.poll_queue)
 
     def handle_ok(self, repo, etag, data):
+        self.auth_blocked = False
         self.errors.pop(repo, None)
         self.etags[repo] = etag
         if data is None or repo not in self.cfg["repos"]:
@@ -648,9 +1145,42 @@ class App:
             self.root.attributes("-topmost", True)
             self.root.after(4000, lambda: self.root.attributes("-topmost", False))
 
+    def apply_error(self, kind="other", wait_until=None):
+        if kind == "auth":
+            self.auth_blocked = True
+        elif kind == "rate_limit":
+            self.rate_block_until = max(self.rate_block_until, wait_until or time.time() + 60)
+
+    def note_rate(self, info):
+        if info and info.get("remaining") is not None:
+            self.rate = dict(info)
+            if self.settings_win:
+                self.settings_win.refresh()
+
+    def open_settings(self):
+        if self.settings_win and self.settings_win.top.winfo_exists():
+            self.settings_win.top.lift()
+            self.settings_win.top.focus_force()
+        else:
+            self.settings_win = SettingsWindow(self)
+
+    def on_token_changed(self, login=None):
+        """Depois de salvar ou remover o token: relê a origem ativa e recomeça as checagens do zero."""
+        self.token, self.token_source = resolve_token(self.creds)
+        self.auth_login = login
+        self.auth_blocked, self.rate_block_until, self.rate = False, 0.0, None
+        self.errors.clear()
+        self.etags.clear()
+        self.next_check = 0
+        if self.busy:
+            self._recheck = True
+        else:
+            self.check_now()
+        self.update_status()
+
     def tick(self):
         if self.running and not self.busy and time.time() >= self.next_check:
-            self.check_now()
+            self.check_now(auto=True)
         elif not self.busy:
             self.update_status()
         self.root.after(1000, self.tick)
